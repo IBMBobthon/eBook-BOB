@@ -1,0 +1,1507 @@
+openapi: 3.0.3
+info:
+  title: E-Bookstore Backend API
+  version: 1.0.0
+  description: |
+    REST API for the E-Bookstore platform (Spring Boot 3, Java 21, PostgreSQL).
+
+    Conventions
+    * Base path is `/api/v1`. All bodies are JSON (`application/json`).
+    * Authentication is a JWT bearer token obtained from `POST /auth/login` (15 minutes). The login response also
+      contains a single-use refresh token (14 days); `POST /auth/refresh` exchanges it for a new access token
+      and a new refresh token.
+    * Catalogue endpoints are public. The cart accepts either a bearer token or an
+      `X-Session-Id` header (guest cart).
+    * Errors use RFC 7807 `application/problem+json`.
+    * Money values are decimal numbers with 2 fraction digits in the store currency (INR).
+    * Field names, enums and limits mirror `db/schema.sql`.
+  contact:
+    name: E-Bookstore Platform Team
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+servers:
+  - url: '{scheme}://{host}/api/v1'
+    description: Configurable server (defaults to local development)
+    variables:
+      scheme:
+        enum: [http, https]
+        default: http
+      host:
+        default: 'localhost:8080'
+tags:
+  - name: Users
+    description: Registration, login and profile
+  - name: Books
+    description: Catalogue browsing, search and recommendations
+  - name: Cart
+    description: Shopping cart
+  - name: Orders
+    description: Checkout, order history and cancellation
+  - name: Payments
+    description: Payment processing and confirmation
+  - name: Addresses
+    description: Delivery address book
+
+paths:
+  # ------------------------------------------------------------------ USERS
+  /auth/register:
+    post:
+      tags: [Users]
+      operationId: registerUser
+      summary: Register a new user
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+            example:
+              email: asha.rao@example.com
+              password: S3cure#Pass1
+              firstName: Asha
+              lastName: Rao
+              phone: '+919800000001'
+      responses:
+        '201':
+          description: User created
+          headers:
+            Location:
+              description: URL of the created profile
+              schema:
+                type: string
+                example: /api/v1/users/me
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /auth/login:
+    post:
+      tags: [Users]
+      operationId: loginUser
+      summary: Log in and obtain a JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: asha.rao@example.com
+              password: S3cure#Pass1
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/refresh:
+    post:
+      tags: [Users]
+      operationId: refreshToken
+      summary: Exchange a refresh token for a new access token
+      description: |
+        Refresh tokens are single use: the response contains a new refresh token that replaces the one sent.
+        Sending a token that was already used revokes the whole login session (possible token theft) and
+        answers 401, so the user has to log in again.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '200':
+          description: New access token and new refresh token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: The refresh token is unknown, expired, already used or revoked
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+
+  /auth/logout:
+    post:
+      tags: [Users]
+      operationId: logoutUser
+      summary: Log out by revoking a refresh token
+      description: |
+        Revokes the login session the refresh token belongs to. Always answers 204, also for unknown tokens.
+        The current access token stays valid until it expires (at most 15 minutes).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '204':
+          description: Session revoked
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /users/me:
+    get:
+      tags: [Users]
+      operationId: getUserProfile
+      summary: Get the profile of the authenticated user
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Current user profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ------------------------------------------------------------------ BOOKS
+  /books:
+    get:
+      tags: [Books]
+      operationId: getAllBooks
+      summary: Get all books (paginated, filterable)
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - name: sort
+          in: query
+          description: Sort order
+          schema:
+            type: string
+            enum: [relevance, price_asc, price_desc, rating_desc, newest, bestselling]
+            default: relevance
+        - name: categoryId
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: author
+          in: query
+          description: Filter by author id
+          schema:
+            type: integer
+            format: int64
+        - name: publisher
+          in: query
+          description: Filter by publisher (brand) name
+          schema:
+            type: string
+        - name: language
+          in: query
+          schema:
+            type: string
+            example: English
+        - name: minPrice
+          in: query
+          schema:
+            type: number
+            format: double
+            minimum: 0
+        - name: maxPrice
+          in: query
+          schema:
+            type: number
+            format: double
+            minimum: 0
+      responses:
+        '200':
+          description: A page of books
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /books/search:
+    get:
+      tags: [Books]
+      operationId: searchBooks
+      summary: Full-text search over title and description
+      security: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Search text
+          schema:
+            type: string
+            minLength: 2
+            maxLength: 100
+          example: art of focus
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: A page of matching books
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /books/{bookId}:
+    get:
+      tags: [Books]
+      operationId: getBookById
+      summary: Get book details
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/BookId'
+      responses:
+        '200':
+          description: Book details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookDetail'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /books/{bookId}/related:
+    get:
+      tags: [Books]
+      operationId: getRelatedBooks
+      summary: Get books related to a book
+      description: Ranked by recommendation score (same author, same category, co-purchase).
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/BookId'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 6
+      responses:
+        '200':
+          description: Related books, best match first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RelatedBook'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /categories/{categoryId}/books:
+    get:
+      tags: [Books]
+      operationId: getBooksByCategory
+      summary: Get books in a category
+      description: Includes books of the category's sub-categories.
+      security: []
+      parameters:
+        - name: categoryId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [relevance, price_asc, price_desc, rating_desc, newest, bestselling]
+            default: relevance
+      responses:
+        '200':
+          description: A page of books
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookPage'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ------------------------------------------------------------------ CART
+  /cart:
+    get:
+      tags: [Cart]
+      operationId: getCart
+      summary: Get the active cart
+      description: |
+        Returns the active cart of the authenticated user, or of the guest session given
+        in `X-Session-Id`. An empty cart is returned if none exists.
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: The cart
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /cart/items:
+    post:
+      tags: [Cart]
+      operationId: addToCart
+      summary: Add a book to the cart
+      description: If the book is already in the cart, the quantity is increased.
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddCartItemRequest'
+            example:
+              bookId: 1
+              quantity: 1
+      responses:
+        '200':
+          description: Cart after the change
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /cart/items/{itemId}:
+    put:
+      tags: [Cart]
+      operationId: updateCartItem
+      summary: Update the quantity of a cart item
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/CartItemId'
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCartItemRequest'
+            example:
+              quantity: 3
+      responses:
+        '200':
+          description: Cart after the change
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    delete:
+      tags: [Cart]
+      operationId: removeCartItem
+      summary: Remove an item from the cart
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/CartItemId'
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: Cart after the item was removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cart'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ------------------------------------------------------------------ ORDERS
+  /orders:
+    post:
+      tags: [Orders]
+      operationId: createOrder
+      summary: Create an order from the active cart
+      description: |
+        Prices the cart, reserves stock and creates the order in `PENDING_PAYMENT`.
+        The order becomes cancellable until `cancellableUntil` (48 hours after placement).
+        Repeating a request with the same `Idempotency-Key` returns the original order.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Client generated unique key (max 64 characters)
+          schema:
+            type: string
+            maxLength: 64
+          example: 7f3c9a1e-2b64-4d1c-9a55-0c1e9b2d4f10
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrderRequest'
+            example:
+              addressId: 1
+      responses:
+        '201':
+          description: Order created
+          headers:
+            Location:
+              schema:
+                type: string
+                example: /api/v1/orders/2
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '200':
+          description: Duplicate request, the existing order is returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Cart is empty or a book is out of stock
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    get:
+      tags: [Orders]
+      operationId: getOrderHistory
+      summary: Get the order history of the authenticated user
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - name: status
+          in: query
+          description: Only return orders in this status
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+      responses:
+        '200':
+          description: A page of orders, newest first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /orders/{orderId}/cancel:
+    post:
+      tags: [Orders]
+      operationId: cancelOrder
+      summary: Cancel an order
+      description: |
+        Allowed only while the order is `CONFIRMED` and the current time is before
+        `cancellableUntil` (48 hours after placement). Stock is restocked and a paid
+        order is refunded.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelOrderRequest'
+            example:
+              reason: Ordered by mistake
+      responses:
+        '200':
+          description: Order cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The order is not in a cancellable state
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: The 48 hour cancellation window has passed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+
+  # ------------------------------------------------------------------ PAYMENTS
+  /payments:
+    post:
+      tags: [Payments]
+      operationId: processPayment
+      summary: Process the payment of an order
+      description: |
+        Charges the order through the payment gateway. Card data is tokenised by the
+        gateway in the browser; only the token is sent here. The API never receives or
+        stores a full card number or CVV.
+        A failed payment can be retried. A successful payment moves the order to `CONFIRMED`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProcessPaymentRequest'
+            example:
+              orderId: 2
+              method: CREDIT_CARD
+              paymentToken: tok_1PXyz1234567890
+      responses:
+        '201':
+          description: Payment attempt recorded (check `status` for the result)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: Payment declined by the gateway
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The order is already paid or is not awaiting payment
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+
+  /payments/{paymentId}/confirmation:
+    get:
+      tags: [Payments]
+      operationId: getPaymentConfirmation
+      summary: Get the purchase confirmation of a successful payment
+      description: Used to render the "your purchase of the following books is successful" screen.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: paymentId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        '200':
+          description: Purchase confirmation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentConfirmation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The payment was not successful, so there is nothing to confirm
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+
+  # ------------------------------------------------------------------ ADDRESSES
+  /addresses:
+    get:
+      tags: [Addresses]
+      operationId: listAddresses
+      summary: List the delivery addresses of the authenticated user
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Addresses, default address first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Address'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Addresses]
+      operationId: addAddress
+      summary: Add a delivery address
+      description: Setting `isDefault` to true clears the default flag on the user's other addresses.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddressRequest'
+            example:
+              label: Home
+              fullName: Asha Rao
+              phone: '+919800000001'
+              line1: 12 Lake View Road
+              line2: Apt 4B
+              landmark: Near City Park
+              city: Bengaluru
+              state: Karnataka
+              postalCode: '560001'
+              countryCode: IN
+              isDefault: true
+      responses:
+        '201':
+          description: Address created
+          headers:
+            Location:
+              schema:
+                type: string
+                example: /api/v1/addresses/1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Address'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /addresses/{addressId}:
+    put:
+      tags: [Addresses]
+      operationId: updateAddress
+      summary: Update a delivery address
+      description: Past orders keep the address snapshot taken when they were placed.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: addressId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddressRequest'
+      responses:
+        '200':
+          description: Address updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Address'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      description: Zero-based page index
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    Size:
+      name: size
+      in: query
+      description: Page size
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    BookId:
+      name: bookId
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    CartItemId:
+      name: itemId
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    SessionId:
+      name: X-Session-Id
+      in: header
+      required: false
+      description: Guest session id. Required for guests, ignored when a bearer token is sent.
+      schema:
+        type: string
+        maxLength: 64
+      example: guest-sess-8f3a21c4
+
+  responses:
+    BadRequest:
+      description: Validation failed or the request is malformed
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Bad Request
+            status: 400
+            detail: Validation failed
+            errors:
+              - field: email
+                message: must be a well-formed email address
+    Unauthorized:
+      description: Missing, invalid or expired token, or bad credentials
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Unauthorized
+            status: 401
+            detail: Invalid or expired token
+    NotFound:
+      description: The resource does not exist or belongs to another user
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Not Found
+            status: 404
+            detail: Book 999 not found
+    Conflict:
+      description: The request conflicts with the current state (duplicate, stock, limits)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            detail: Email is already registered
+
+  schemas:
+    # ---------------------------------------------------------- common
+    Problem:
+      type: object
+      description: RFC 7807 problem details
+      required: [title, status]
+      properties:
+        type:
+          type: string
+          example: about:blank
+        title:
+          type: string
+          example: Bad Request
+        status:
+          type: integer
+          example: 400
+        detail:
+          type: string
+        instance:
+          type: string
+        errors:
+          type: array
+          description: Field level validation errors
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+
+    PageInfo:
+      type: object
+      required: [page, size, totalElements, totalPages]
+      properties:
+        page:
+          type: integer
+          example: 0
+        size:
+          type: integer
+          example: 20
+        totalElements:
+          type: integer
+          format: int64
+          example: 6
+        totalPages:
+          type: integer
+          example: 1
+
+    # ---------------------------------------------------------- users
+    RegisterRequest:
+      type: object
+      required: [email, password, firstName]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 255
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 72
+          description: At least 8 characters. Stored as a BCrypt hash.
+        firstName:
+          type: string
+          maxLength: 100
+        lastName:
+          type: string
+          maxLength: 100
+        phone:
+          type: string
+          pattern: '^\+?[0-9]{7,15}$'
+          example: '+919800000001'
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+
+    RefreshTokenRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken:
+          type: string
+          maxLength: 200
+          description: Refresh token received from login or from the previous refresh
+
+    AuthResponse:
+      type: object
+      required: [accessToken, tokenType, expiresIn, refreshToken, refreshExpiresIn, user]
+      properties:
+        accessToken:
+          type: string
+          description: JWT, sent on later requests in the Authorization header as "Bearer <token>"
+        tokenType:
+          type: string
+          example: Bearer
+        expiresIn:
+          type: integer
+          description: Access token lifetime in seconds
+          example: 900
+        refreshToken:
+          type: string
+          description: Opaque single-use token for POST /auth/refresh; keep it secret
+        refreshExpiresIn:
+          type: integer
+          description: Refresh token lifetime in seconds
+          example: 1209600
+        user:
+          $ref: '#/components/schemas/UserProfile'
+
+    UserProfile:
+      type: object
+      required: [id, email, firstName, role, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        email:
+          type: string
+          format: email
+          example: asha.rao@example.com
+        firstName:
+          type: string
+          example: Asha
+        lastName:
+          type: string
+          nullable: true
+          example: Rao
+        phone:
+          type: string
+          nullable: true
+          example: '+919800000001'
+        role:
+          type: string
+          enum: [CUSTOMER, ADMIN]
+        createdAt:
+          type: string
+          format: date-time
+        lastLoginAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    # ---------------------------------------------------------- books
+    AuthorSummary:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        name:
+          type: string
+          example: Daniel Reed
+
+    CategorySummary:
+      type: object
+      required: [id, name, slug]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 3
+        name:
+          type: string
+          example: Lifestyle
+        slug:
+          type: string
+          example: lifestyle
+
+    BookSummary:
+      type: object
+      required: [id, title, authors, mrp, salePrice, inStock]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        isbn:
+          type: string
+          example: 978-1-00000-001-1
+        title:
+          type: string
+          example: The Joy of Minimalism
+        authors:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuthorSummary'
+        categoryId:
+          type: integer
+          format: int64
+          example: 3
+        coverUrl:
+          type: string
+          nullable: true
+        mrp:
+          type: number
+          format: double
+          example: 199.00
+        salePrice:
+          type: number
+          format: double
+          example: 149.00
+        avgRating:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+          example: 4.5
+        ratingCount:
+          type: integer
+          example: 210
+        inStock:
+          type: boolean
+          example: true
+
+    BookDetail:
+      allOf:
+        - $ref: '#/components/schemas/BookSummary'
+        - type: object
+          properties:
+            description:
+              type: string
+              nullable: true
+            category:
+              $ref: '#/components/schemas/CategorySummary'
+            publisher:
+              type: string
+              nullable: true
+              example: Clearwater Press
+            language:
+              type: string
+              example: English
+            format:
+              type: string
+              enum: [PAPERBACK, HARDCOVER, EBOOK]
+            pages:
+              type: integer
+              nullable: true
+              example: 224
+            publishedOn:
+              type: string
+              format: date
+              nullable: true
+            stockQty:
+              type: integer
+              minimum: 0
+              example: 120
+
+    RelatedBook:
+      allOf:
+        - $ref: '#/components/schemas/BookSummary'
+        - type: object
+          properties:
+            score:
+              type: number
+              format: double
+              description: Recommendation score, higher is a better match
+              example: 0.82
+            reason:
+              type: string
+              nullable: true
+              example: CO_PURCHASE
+
+    BookPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [content]
+          properties:
+            content:
+              type: array
+              items:
+                $ref: '#/components/schemas/BookSummary'
+
+    # ---------------------------------------------------------- cart
+    AddCartItemRequest:
+      type: object
+      required: [bookId, quantity]
+      properties:
+        bookId:
+          type: integer
+          format: int64
+          minimum: 1
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 20
+
+    UpdateCartItemRequest:
+      type: object
+      required: [quantity]
+      properties:
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 20
+
+    CartItem:
+      type: object
+      required: [id, book, quantity, unitPrice, lineTotal]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1
+        book:
+          $ref: '#/components/schemas/BookSummary'
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 20
+          example: 2
+        unitPrice:
+          type: number
+          format: double
+          description: Current sale price of the book
+          example: 159.00
+        lineTotal:
+          type: number
+          format: double
+          example: 318.00
+
+    Cart:
+      type: object
+      required: [items, itemCount, subtotal]
+      properties:
+        id:
+          type: integer
+          format: int64
+          nullable: true
+          description: Null when the cart is empty and not yet created
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CartItem'
+        itemCount:
+          type: integer
+          description: Total quantity of all items
+          example: 3
+        subtotal:
+          type: number
+          format: double
+          example: 467.00
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    # ---------------------------------------------------------- orders
+    OrderStatus:
+      type: string
+      enum: [PENDING_PAYMENT, PAYMENT_FAILED, CONFIRMED, SHIPPED, DELIVERED, CANCELLED]
+
+    CreateOrderRequest:
+      type: object
+      required: [addressId]
+      properties:
+        addressId:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Delivery address, must belong to the user
+
+    CancelOrderRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+
+    OrderItem:
+      type: object
+      required: [id, bookId, title, unitPrice, quantity, lineTotal]
+      properties:
+        id:
+          type: integer
+          format: int64
+        bookId:
+          type: integer
+          format: int64
+        title:
+          type: string
+          description: Title at the time of purchase
+        unitPrice:
+          type: number
+          format: double
+          description: Price at the time of purchase
+        quantity:
+          type: integer
+          minimum: 1
+        lineTotal:
+          type: number
+          format: double
+
+    ShippingAddress:
+      type: object
+      description: Address snapshot stored with the order
+      properties:
+        full_name:
+          type: string
+        line1:
+          type: string
+        line2:
+          type: string
+          nullable: true
+        city:
+          type: string
+        state:
+          type: string
+        postal_code:
+          type: string
+        country_code:
+          type: string
+
+    Order:
+      type: object
+      required: [id, orderNumber, status, items, subtotal, totalAmount, placedAt, cancellableUntil, cancellable]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 2
+        orderNumber:
+          type: string
+          example: EB-2026-000002
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderItem'
+        shippingAddress:
+          $ref: '#/components/schemas/ShippingAddress'
+        subtotal:
+          type: number
+          format: double
+          example: 398.00
+        discountAmount:
+          type: number
+          format: double
+          example: 50.00
+        taxAmount:
+          type: number
+          format: double
+          example: 0.00
+        shippingAmount:
+          type: number
+          format: double
+          example: 0.00
+        totalAmount:
+          type: number
+          format: double
+          description: subtotal - discountAmount + taxAmount + shippingAmount
+          example: 348.00
+        placedAt:
+          type: string
+          format: date-time
+        cancellableUntil:
+          type: string
+          format: date-time
+          description: placedAt + 48 hours
+        cancellable:
+          type: boolean
+          description: True when the order can still be cancelled right now
+        cancelledAt:
+          type: string
+          format: date-time
+          nullable: true
+        cancelReason:
+          type: string
+          nullable: true
+
+    OrderPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [content]
+          properties:
+            content:
+              type: array
+              items:
+                $ref: '#/components/schemas/Order'
+
+    # ---------------------------------------------------------- payments
+    PaymentMethod:
+      type: string
+      enum: [CREDIT_CARD, DEBIT_CARD, UPI, NET_BANKING, WALLET]
+
+    ProcessPaymentRequest:
+      type: object
+      required: [orderId, method, paymentToken]
+      properties:
+        orderId:
+          type: integer
+          format: int64
+          minimum: 1
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        paymentToken:
+          type: string
+          description: Single-use token from the payment gateway. Never send card numbers or CVV.
+          maxLength: 200
+
+    Payment:
+      type: object
+      required: [id, orderId, method, amount, currency, status, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 2
+        orderId:
+          type: integer
+          format: int64
+          example: 2
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        amount:
+          type: number
+          format: double
+          example: 348.00
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: INR
+        status:
+          type: string
+          enum: [INITIATED, SUCCESS, FAILED, REFUNDED]
+        gatewayTxnId:
+          type: string
+          nullable: true
+          example: txn_1002
+        cardLast4:
+          type: string
+          nullable: true
+          pattern: '^[0-9]{4}$'
+          example: '4242'
+        failureReason:
+          type: string
+          nullable: true
+          example: Card declined
+        paidAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+
+    PaymentConfirmation:
+      type: object
+      required: [message, payment, order]
+      properties:
+        message:
+          type: string
+          example: Your purchase of the following books is successful
+        payment:
+          $ref: '#/components/schemas/Payment'
+        order:
+          $ref: '#/components/schemas/Order'
+
+    # ---------------------------------------------------------- addresses
+    AddressRequest:
+      type: object
+      required: [fullName, phone, line1, city, state, postalCode]
+      properties:
+        label:
+          type: string
+          maxLength: 30
+          example: Home
+        fullName:
+          type: string
+          maxLength: 150
+        phone:
+          type: string
+          pattern: '^\+?[0-9]{7,15}$'
+        line1:
+          type: string
+          maxLength: 255
+        line2:
+          type: string
+          maxLength: 255
+        landmark:
+          type: string
+          maxLength: 255
+        city:
+          type: string
+          maxLength: 100
+        state:
+          type: string
+          maxLength: 100
+        postalCode:
+          type: string
+          maxLength: 12
+        countryCode:
+          type: string
+          pattern: '^[A-Z]{2}$'
+          default: IN
+        isDefault:
+          type: boolean
+          default: false
+
+    Address:
+      allOf:
+        - type: object
+          required: [id]
+          properties:
+            id:
+              type: integer
+              format: int64
+              example: 1
+        - $ref: '#/components/schemas/AddressRequest'
+        - type: object
+          properties:
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
